@@ -10,3 +10,12 @@ getRegister	KEYWORD2
 lastUploadUs	KEYWORD2
 ICND2153_DEFAULT_PINS	LITERAL1
 dimRangeActive	KEYWORD2
+getGrayFloor	KEYWORD2
+lastBuildUs	KEYWORD2
+uploading	KEYWORD2
+frameRow	KEYWORD2
+frameReady	KEYWORD2
+gainActive	KEYWORD2
+setPanelPlace	KEYWORD2
+panelCount	KEYWORD2
+setTaskPriority	KEYWORD2

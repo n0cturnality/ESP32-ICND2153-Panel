@@ -1,0 +1,28 @@
+# Changelog
+
+## 0.3.0
+
+- **Chaining:** up to 8 panels on one chain. The constructor takes the arrangement
+  (`panelsWide`, `panelsHigh`), and `setPanelPlace()` sets where each chain panel sits and
+  whether it's turned 180°. Tested with three panels in a column. New ChainTest example.
+- **Steady dim colours during animation:** `gainBrightness` sets brightness with the chips'
+  8-bit LED current gain instead of scaling the image, so dim colours no longer shimmer while
+  frames update (`gainExponent`, `gainMin`, `gainActive()`). Off by default; recommended.
+- **`grayLift`:** with `setGrayFloor()`, shifts every lit level up instead of raising only the
+  darkest, so dark gradients stay distinct. `getGrayFloor()` added.
+- **Faster, leaner uploads:** colour lookup tables when building the stream;
+  `pipelineUpload` builds the next slice while one plays; frame buffers are allocated in
+  chunks in `begin()`; `singleBuffer` with `frameRow()` / `frameReady()` keeps one frame buffer.
+- **`uploading()`** for animations that render the next frame while one uploads;
+  `lastBuildUs()`, `setTaskPriority()`, `uploadCore()`, `benchBuild()` for diagnostics.
+- **README:** the ICND2153 current gain and range bits of register 6, the scan rate and PWM
+  cycle, and the full low-level shimmer investigation. New FlickerLab example with the test
+  commands used.
+
+## 0.2.0
+
+- Flicker-free low brightness with the chips' low-current range (`useDimRange`).
+
+## Earlier
+
+- First release: one 96×48 panel, I2S DMA refresh, background uploads, Adafruit GFX.

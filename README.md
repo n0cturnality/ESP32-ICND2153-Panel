@@ -7,10 +7,12 @@ These panels have the familiar HUB75 connector, but they aren't ordinary shift-r
 - **Hardware refresh.** The whole scan runs from DMA memory through the ESP32's I2S peripheral: no CPU time, perfectly even timing, no flicker.
 - **Tear-free updates.** Draw a frame, then flip it. Uploads happen in the background while the panel stays lit.
 - **Adafruit GFX drawing.** Text, shapes, bitmaps, fonts and rotation all work as usual.
+- **Chaining.** Up to 8 panels on one chain, in any arrangement, with panels turned 180° where needed.
+- **Steady dim colours during animation.** Brightness can be set with the chips' LED current instead of the image values (`gainBrightness`), which keeps dim colours from shimmering while frames update.
 - **Same colours as ESP32-HUB75-MatrixPanel-DMA.** The colour mapping matches that library's 6-bit CIE mapping exactly, so a project can mix both panel types.
 - **Familiar API.** `begin()`, `clearScreen()`, `flipDMABuffer()`, `setBrightness8()` and `color565()` work like they do in ESP32-HUB75-MatrixPanel-DMA, so existing sketches port with few changes.
 
-> **Status: 0.2.0, single panel.** Built and tested on one panel model (below) with a classic ESP32. Panel size, colour order and orientation are currently fixed to that panel; chaining and other layouts are planned. Reports from other ICND2153 panels are very welcome.
+> **Status: 0.3.0.** Built and tested on one panel model (below) with a classic ESP32, as a single panel and as a column of three chained panels. Panel size, colour order and orientation within a panel are currently fixed to that panel. Reports from other ICND2153 panels are very welcome.
 
 ## Tested hardware
 
@@ -58,6 +60,25 @@ static const ICND2153Pins pins = {
 ICND2153PanelDMA panel(pins);
 ```
 
+## Chaining panels
+
+Connect the ESP32 to the first panel's input, then a HUB75 ribbon from each panel's output to the next panel's input. Tell the constructor how the panels are arranged; the drawing canvas becomes one big screen.
+
+```cpp
+ICND2153PanelDMA panel(ICND2153_DEFAULT_PINS, 2, 1);   // 2 wide x 1 high: a 192x48 canvas
+```
+
+By default chain panel 0 (the one the ESP32 is plugged into) is the top-left tile, panel 1 the next one to the right, and so on row by row. If your ribbons run differently, or a panel is mounted upside down, place each panel yourself:
+
+```cpp
+panel.setPanelPlace(0, 1, 0, false);   // chain panel 0 is the right-hand tile
+panel.setPanelPlace(1, 0, 0, true);    // chain panel 1 is the left-hand tile, turned 180 degrees
+```
+
+The ChainTest example shows numbered tiles and prints the right `setPanelPlace()` lines for your setup. Each panel needs its own 5 V feed (about 0.75 A each at full white), all grounds joined. Up to 8 panels.
+
+Tested: three panels in a column (96×144), wired from the bottom up with the middle panel turned 180°. Each upload carries three times the data: continuous animation there ran at about 6 frames per second with two upload passes and about 10 with one (`doubleUpload = false`).
+
 ## Usage
 
 ```cpp
@@ -84,6 +105,9 @@ void loop() {
 
 | Call | What it does |
 |---|---|
+| `ICND2153PanelDMA(pins, panelsWide, panelsHigh)` | Pins (default `ICND2153_DEFAULT_PINS`) and the panel arrangement (default 1 × 1). |
+| `setPanelPlace(i, tileX, tileY, rotated180)` | Where chain panel `i` sits on the canvas, and whether it's turned 180°. |
+| `panelCount()` | Number of chained panels. |
 | `begin()` | Allocates buffers, starts the DMA refresh and the upload task, shows a black frame. Returns `false` if out of DMA memory. |
 | Adafruit GFX calls | Draw into an off-screen buffer: `drawPixel`, `fillRect`, `print`, `drawRGBBitmap`, `setFont`, `setRotation`, and so on. |
 | `flipDMABuffer()` | Hands the finished drawing to the panel and returns immediately. Safe to call from timer callbacks. If frames arrive faster than they can be uploaded, the newest one wins. |
@@ -92,18 +116,26 @@ void loop() {
 | `setBrightness8(0-255)` | Sets brightness and re-sends the frame on screen. |
 | `setBrightness(0-255)` | Sets brightness for the next flip. |
 | `color565(r, g, b)` | Packs 8-bit RGB into the 16-bit colour Adafruit GFX uses. |
-| `lastUploadUs()` | How long the last upload took. |
+| `lastUploadUs()`, `lastBuildUs()` | How long the last upload took, and the part of it spent building slices. |
+| `uploading()` | True while a frame is waiting or being uploaded. Render the next frame meanwhile and flip once it's false, so no frame is dropped. |
+| `frameRow(y)`, `frameReady()` | With `singleBuffer`: write the next frame's rows directly (RGB565, whole display width), then send it. Only while `uploading()` is false. |
+| `gainActive()`, `dimRangeActive()` | Which brightness path is in use: the gain set by `gainBrightness` (0 = not in use), and whether the low-current range is on. |
+| `setTaskPriority(p)` | Changes the upload task's priority, also after `begin()`. |
 | `setRegister(i, r, g, b)` / `getRegister(i, c)` | Advanced: chip configuration registers, see below. |
-| `setGrayFloor(n)` | Advanced: minimum level for lit LEDs (default 0 = off). |
+| `setGrayFloor(n)`, `getGrayFloor()` | Advanced: minimum level for lit LEDs, 0–4095 (default 0 = off). See `grayLift`. |
 
 ### Settings (set before `begin()`)
 
 | Setting | Default | Notes |
 |---|---|---|
 | `busMHz` | 20 | I2S word clock: 5, 10 or 20 MHz. The panel's GCLK runs at half this. |
-| `uploadParts` | 4 | The image is uploaded in this many slices through one reused buffer. 1 is fastest but needs about 100 KB of DMA memory. |
-| `doubleUpload` | true | Writes both of the chips' image buffers. Needed for reliable updates. |
+| `uploadParts` | 0 (auto) | The image is uploaded in this many slices through one reused buffer: 1, 2, 3, 4, 6, 8, 12 or 24. 0 picks 4 per panel (4 for one panel, 8 for two). Fewer slices are faster but need more DMA memory. |
+| `doubleUpload` | true | Writes the image twice per update. Steadier on the single-panel test (with gray-scaled brightness). One pass halves the upload time: on the three-panel column, about 10 frames per second instead of 6. |
+| `pipelineUpload` | true | Builds the next slice while the current one plays. Faster, but needs one more slice buffer (up to ~18 KB of DMA memory); falls back if the memory isn't there. Set false to leave memory for Wi-Fi/HTTPS. |
+| `singleBuffer` | false | Keeps one frame buffer instead of three (saves two frames: 18 KB per panel). The Adafruit GFX calls then draw nothing; use `frameRow()` / `frameReady()`. For sketches that render into their own buffer anyway. |
 | `useDimRange` | true | Below `dimRangeBelow`, use the chips' low-current range with the image scaled up per colour. Removes flicker at low brightness, with a slight colour shift. |
+| `gainBrightness` | false | Set brightness with the chips' current gain instead of scaling gray values, so dim colours keep full PWM and don't shimmer during animations. Covers brightness down to about 20 (`gainMin` 40); below that the gray-scaling path takes over. `gainExponent` (1.38) and `gainMin` were measured on the tested panel. Low gain tints white slightly yellow, like the low range. Recommended. |
+| `grayLift` | false | With `setGrayFloor()`: shift every lit level up so the darkest sits at the floor, instead of raising only the levels below it. Keeps dark gradients distinct while still avoiding the tiny levels that shimmer during animations. New in 0.3.0 and less tested than the clamp. |
 | `dimRangeBelow` | 28 | Brightness below which `useDimRange` switches to the low range (capped at the smallest ratio × 255). |
 | `dimRangeRatio[3]` | 0.248, 0.235, 0.227 | Low/normal output per LED colour {R, G, B}, used by `useDimRange`. Measured on the tested panel. |
 | `vsyncOnUpdate` | false | Sends VSYNC at the start of each update. On makes animations tear. |
@@ -113,7 +145,7 @@ void loop() {
 ## Resource use
 
 - **Peripherals:** I2S1 and its DMA.
-- **RAM:** about 65 KB. That's the DMA buffers and descriptors (~34 KB), the drawing buffer and two frame snapshots (~27 KB), and the upload task's stack (4 KB).
+- **RAM:** about 65 KB for one panel. That's the DMA buffers and descriptors (~34 KB), the drawing buffer and two frame snapshots (~27 KB), and the upload task's stack (4 KB). Each extra panel adds about 27 KB of frame buffers (9 KB with `singleBuffer`); the DMA buffers grow with the slice size, so more `uploadParts` keeps them small. `pipelineUpload` adds one more slice buffer.
 - **CPU:** the refresh uses none. Each update builds and uploads the frame in a few milliseconds on core 0, at low priority.
 
 ## How it works
@@ -148,7 +180,7 @@ The setup sequence is: pre-activate, enable outputs, VSYNC, then each register p
 |---|---|---|
 | 2 | `0x0008` | From board707's DMD_STM32 |
 | 4 | `0x1770` | Bits 8–12 = scan lines − 1 (`0x17` = 24) |
-| 6 | `0x67FF` | **Tested.** High byte bits 0–1: `11` normal current range, `01` low range (about 24% of the normal output, measured per colour: red 0.248, green 0.235, blue 0.227; change only these two bits, as `0x41` instead of `0x65` made unlit LEDs glow brown), `00` off. The `0x40` bit must stay set (clearing it gives a full-on fault state). Low byte bits 2–7: LED current trim; `FF` gave 0.72 A at full white versus 0.53 A at `07`. High byte bits 2–5 showed no measurable effect on brightness or flicker. This layout matches the STP1612PW05's configuration register, which these chips reportedly copy: bits 2–9 there are an 8-bit current gain, bits 11–12 a PWM counting mode and bit 10 the data sync mode. |
+| 6 | `0x67FF` | **Tested.** The LED current. Bit 9 is the current range (`1` normal, `0` low: about 24% of the normal output, measured per colour: red 0.248, green 0.235, blue 0.227); this matches the datasheet's `cfg2[9]`. Bits 1–8 are an 8-bit current gain (the datasheet's "8-bit current gain, 12.5%–200%"): light output follows about (gain/255)^1.38, and below a gain of about 40 green and blue fade out before red (30: blue fading, 20: only red left), with a slight yellow tint from 40 down, like the low range. Full gain gave 0.72 A at full white. The `0x40` bit (bit 14) must stay set (clearing it gives a full-on fault state), and the other high bits should stay as they are: `0x41` instead of `0x65` in the high byte made unlit LEDs glow brown. Bits 10–13 showed no measurable effect on brightness or flicker, though in the STP1612PW05, which these chips reportedly copy, bits 11–12 are a PWM counting mode and bit 10 the data sync mode. |
 | 8 | `0x40F7` | No measurable effect from the variations tried |
 | 10 | `0x0040` | No measurable effect from the variations tried |
 
@@ -159,7 +191,20 @@ The setup sequence is: pre-activate, enable outputs, VSYNC, then each register p
 - **Data is shifted MSB first,** one 16-bit word per output channel. The image is sent row by row; within a row, channel by channel, with one word per chip in the chain for each channel. The last bit of the last chip's word gets the 1-clock data latch.
 - **GCLK must not have gaps within a frame.** Jittery software-generated GCLK flickers visibly, which is why this driver uses DMA.
 - **Updates:** two upload passes, each ending with VSYNC, with no VSYNC at the start of an update. The very first upload after power-on does include the start VSYNC. Other combinations froze the image, showed frames out of order, or tore during animations.
-- **Low levels flicker.** A full 14-bit PWM cycle takes about 40 ms, so small values pulse at roughly 25 Hz. `useDimRange` handles low brightness: below `dimRangeBelow` (default 28) it switches the chips to their low-current range and scales each colour up by its own ratio, so the same light uses about 4× larger PWM values. The LEDs' colour shifts slightly at low current, so keep the switch at the level where flicker starts. A minimum level for lit LEDs (`setGrayFloor`) is another option, but it stops the darkest shades from lighting, so it's off by default.
+- **Scan rate:** one scan frame (24 rows × 286 words) takes 343 µs at the 20 MHz word clock, 2914 frames per second. The chip's 14-bit PWM cycle spans 128 scan frames (7 bits within a row's 128 brightness clocks, 7 across frames), about 44 ms, so the lowest levels light only a few times per cycle, about 23 Hz.
+
+### Low-level shimmer (what we found, and the fix)
+
+Dim colours can shimmer on these panels while the screen animates. This took a while to pin down, so here is everything we measured, on one panel unless noted (the FlickerLab example has all the test commands):
+
+- **Static images never flicker,** at any brightness, with any of the methods below. The shimmer only appears while frames are being updated.
+- **The cause: every upload disturbs pixels with very small gray values,** even pixels whose data hasn't changed. Bright pixels don't show it. With brightness done the usual way (scaling the image values), a dim screen is made of small values, so it shimmers from brightness 28 up, most visibly on dim edges and shadows, and only barely above 77. Below 28, `useDimRange` already kept it steady.
+- **The upload protocol isn't the problem.** Leaving VSYNC out, holding it to a PWM-cycle boundary (cycle 64, 128 or 256), starting uploads at a cycle boundary, or skipping the per-upload setup sequence all made it the same or worse. One data pass instead of two was worse on the single panel.
+- **A faster clock doesn't help.** 26.7 MHz ran cleanly with no visible difference from 20 MHz; asking for 40 MHz gave about 32 MHz and a garbled image (CLK is the I2S word clock, and the chips' data clock is rated to 25 MHz). Keep `busMHz` at 20.
+- **The fix: set brightness with the LED current.** With `gainBrightness = true`, image values stay full-scale and `setBrightness()` lowers the chips' 8-bit current gain instead (register 6, above). Dim colours keep long PWM pulses and stay steady. Matched by eye: gain 100 = brightness 70 and gain 155 = brightness 128 by scaling, which fits light ∝ (gain/255)^1.38 at both points. Below about brightness 20 (gain 40) colours start to drop out, so the driver falls back to the low-current range there, which is also steady.
+- **Dark colours in the artwork itself** (a night sky, faint glows, shadows) are small values at any brightness, so the gain alone can't fix them. On a three-panel column showing an animated scene, a gray floor of 800 (`setGrayFloor(800)`) was needed before they were steady. `grayLift` shifts every lit colour up by the floor instead of raising only the darkest ones, so dark gradients stay distinct.
+
+In short, for animated content: `gainBrightness = true`, and if the artwork has very dark tones, a gray floor (around 800) with `grayLift = true`.
 
 ### Tested-panel specifics (currently fixed in code)
 
@@ -170,10 +215,11 @@ The setup sequence is: pre-activate, enable outputs, VSYNC, then each register p
 
 ## Known limitations
 
-- Single 96×48 panel with the layout above; chaining and other panel sizes are planned.
+- 96×48 panels with the layout above only; other panel sizes are planned.
 - Classic ESP32 only (I2S parallel mode). ESP32-S3 support would need the LCD_CAM peripheral.
 - A brief splash stutter can appear while Wi-Fi starts up, mostly right after flashing. Wi-Fi's start-up work briefly delays the upload task on core 0.
-- At low brightness, dim pixels flicker slightly while an animation runs. Each update ends with VSYNC, which disturbs dim pixels. Updates without VSYNC don't flicker but tear, and sending fewer VSYNCs made it worse. Static images are unaffected.
+- Dim colours shimmer slightly while an animation runs unless `gainBrightness` is on (and, for very dark artwork, a gray floor). See [Low-level shimmer](#low-level-shimmer-what-we-found-and-the-fix). Static images are unaffected.
+- With `gainBrightness`, white turns slightly yellow at the lowest gains (about brightness 20–40). A per-colour gain correction is possible through `setRegister()` but not built in yet.
 - Below `dimRangeBelow` the low-current range shifts colours slightly (`useDimRange = false` keeps true colours, but low levels flicker).
 
 ## Credits
@@ -183,7 +229,10 @@ This driver builds on other people's reverse-engineering work:
 - **[board707/DMD_STM32](https://github.com/board707/DMD_STM32):** the FM6353/ICN2153 protocol, register values and 138-GCLK timing.
 - **[CamelCaseName/HUB75Enano](https://github.com/CamelCaseName/HUB75Enano)** and its [ICND2153 write-up](https://gist.github.com/CamelCaseName/59bd58b002521df8daf4efca69d01e2e): the first public notes on driving these chips.
 - **The SPWM panel discussions in [hzeller/rpi-rgb-led-matrix](https://github.com/hzeller/rpi-rgb-led-matrix/issues/1866):** datasheets, register maps and captures for many SPWM drivers.
+- **ICND2153 datasheet (ChipOne, V1.4):** the current gain and range bits.
 - **[ESP32-HUB75-MatrixPanel-DMA](https://github.com/mrcodetastic/ESP32-HUB75-MatrixPanel-DMA):** the reference for the ESP32 I2S parallel-mode setup and the CIE colour mapping this library matches.
+
+Other ICND2153 projects: [JuPfu/hub75](https://github.com/JuPfu/hub75) (Raspberry Pi Pico) and [tamasfonak/pi-icnd2153](https://github.com/tamasfonak/pi-icnd2153) (Raspberry Pi).
 
 ## License
 
