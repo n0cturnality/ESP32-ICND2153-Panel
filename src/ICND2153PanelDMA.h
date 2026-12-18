@@ -71,16 +71,17 @@ static const ICND2153Pins ICND2153_DEFAULT_PINS = {
 
 class ICND2153PanelDMA : public Adafruit_GFX {
  public:
-  static const int PANEL_W = 96;
+  static const int PANEL_W = 96;           // one panel
   static const int PANEL_H = 48;
   static const int SCAN = 24;
-  static const int CHIPS = 6;
+  static const int CHIPS = 6;               // driver chips per data line, per panel
+  static const int MAX_PANELS = 8;
   static const uint16_t GRAY_MAX = 0x3FFF;
-  static const int STREAM_WORDS = SCAN * 16 * CHIPS * 16;  // one word per data clock, whole image
 
   // ---- Settings: change before begin() ----
   int busMHz = 20;               // I2S word clock: 5, 10 or 20 (MHz). GCLK runs at half this.
-  int uploadParts = 4;           // slices per upload: 1, 2, 3, 4, 6, 8 (more = less memory, slower)
+  int uploadParts = 0;           // slices per upload: 1, 2, 3, 4, 6, 8, 12 or 24 (more = less memory,
+                                 // slower). 0 = automatic: 4 per panel in the chain.
   bool clkInvert = false;        // try true if the image is garbled or shifted
   bool swapWords = true;         // classic ESP32 16-bit I2S quirk: outputs each word pair swapped
   int gclkPerRow = 138;          // required by the chip (96 and 80 lose row sync)
@@ -98,20 +99,66 @@ class ICND2153PanelDMA : public Adafruit_GFX {
   // image up so brightness matches across the switch. Measured on the tested panel.
   float dimRangeRatio[3] = {0.248f, 0.235f, 0.227f};
   bool vsyncOnUpdate = false;    // VSYNC in every update's setup (on makes animations tear)
+  // Brightness by LED current (register 2's gain) instead of gray scaling. Gray values stay
+  // full-scale, so dim colours keep long, even PWM pulses: with gray scaling, small levels
+  // shimmer while the screen animates (every upload disturbs them). Measured on the tested
+  // panel: light output ~ (gain / 255) ^ gainExponent, and below gain ~40 the green and blue
+  // LEDs fade out before red. Brightness that would need less than gainMin falls back to the
+  // gray-scaling path (with useDimRange below dimRangeBelow). Set before begin() or any time;
+  // applied with the next setBrightness().
+  bool gainBrightness = false;
+  float gainExponent = 1.38f;    // fitted: gain 100 = brightness 70, gain 155 = brightness 128
+  uint8_t gainMin = 40;          // lowest gain used (about brightness 20 with the values above)
+  bool grayLift = false;         // with setGrayFloor(): lift every lit level (true) or clamp (false)
   bool gclkDuringUpload = true;  // keep the panel lit while uploading
 
-  explicit ICND2153PanelDMA(const ICND2153Pins &pins = ICND2153_DEFAULT_PINS)
-      : Adafruit_GFX(PANEL_W, PANEL_H), _p(pins) {}
+  // panelsWide x panelsHigh panels on one HUB75 chain (input -> panel 1 -> out -> panel 2 ...).
+  // The drawing surface is panelsWide*96 x panelsHigh*48. By default chain panel i sits at
+  // tile (i % panelsWide, i / panelsWide); change that with setPanelPlace().
+  explicit ICND2153PanelDMA(const ICND2153Pins &pins = ICND2153_DEFAULT_PINS,
+                            uint8_t panelsWide = 1, uint8_t panelsHigh = 1)
+      : Adafruit_GFX(PANEL_W * clampTiles(panelsWide, 1), PANEL_H * clampTiles(panelsHigh, clampTiles(panelsWide, 1))),
+        _p(pins) {
+    _tilesX = clampTiles(panelsWide, 1);
+    _tilesY = clampTiles(panelsHigh, _tilesX);
+    _n = _tilesX * _tilesY;
+    _chips = CHIPS * _n;
+    _w = PANEL_W * _tilesX;
+    _h = PANEL_H * _tilesY;
+    for (int i = 0; i < _n; i++) _place[i] = {(uint8_t)(i % _tilesX), (uint8_t)(i / _tilesX), false};
+    _rpc = FB_CHUNK_PX / _w;
+    if (_rpc > _h) _rpc = _h;
+    _nch = (_h + _rpc - 1) / _rpc;
+    // The frame buffers are allocated in begin(), not here: a global panel object is built
+    // before the ESP32 has finished starting up (and before Arduino frees the Bluetooth
+    // memory), and grabbing ~80 KB that early can leave the system without memory to boot.
+  }
+
+  // Where chain panel `index` (0 = the one the ESP32 feeds) sits on the drawing surface, in
+  // panel tiles, and whether it's mounted turned 180 degrees relative to the first panel.
+  // Takes effect on the next upload.
+  void setPanelPlace(int index, int tileX, int tileY, bool rotated180) {
+    if (index < 0 || index >= _n || tileX < 0 || tileX >= _tilesX || tileY < 0 || tileY >= _tilesY) return;
+    _place[index] = {(uint8_t)tileX, (uint8_t)tileY, rotated180};
+    if (_begun) requestUpload();
+  }
+  int panelCount() const { return _n; }
 
   bool begin() {
     if (_begun) return true;
     if (busMHz != 5 && busMHz != 10 && busMHz != 20) busMHz = 20;
-    if (uploadParts < 1 || SCAN % uploadParts != 0) uploadParts = 4;
-    _partWords = STREAM_WORDS / uploadParts;
+    if (!allocFrames()) {
+      Serial.printf("ICND2153PanelDMA: frame buffers need 3 x %u bytes; free heap %u, largest block %u\n",
+                    (unsigned)(_w * _h * 2), (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+                    (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+      return fail("frame buffers");
+    }
+    if (uploadParts < 1 || SCAN % uploadParts != 0) {        // automatic: 4 slices per panel
+      uploadParts = SCAN;
+      for (int d : {4, 6, 8, 12, 24}) if (d >= 4 * _n) { uploadParts = d; break; }
+    }
+    _partWords = SCAN * 16 * _chips * 16 / uploadParts;
     buildGamma();
-    memset(_draw, 0, sizeof(_draw));
-    memset(_snapA, 0, sizeof(_snapA));
-    memset(_snapB, 0, sizeof(_snapB));
 
     // ---- buffers ----
     std::vector<uint16_t> v;
@@ -132,6 +179,12 @@ class ICND2153PanelDMA : public Adafruit_GFX {
     }
     ok = ok && makeChain(_chLast, {&_stream, &_finish, &_vsync});
     if (!ok) return fail("upload descriptors");
+    // a second slice buffer so the next slice can be built while one plays (optional)
+    _pipe = false;
+    if (pipelineUpload && uploadParts > 1) {
+      if (allocSegs(_streamB) && makeChain(_chMidB, {&_streamB, &_finish}) && makeChain(_chLastB, {&_streamB, &_finish, &_vsync})) _pipe = true;
+      else Serial.println("ICND2153PanelDMA: no memory for a second slice buffer; uploading without overlap");
+    }
 
     // ---- hardware: start looping the refresh frame, then upload a black image ----
     setupPins();
@@ -159,12 +212,15 @@ class ICND2153PanelDMA : public Adafruit_GFX {
       case 2: x = WIDTH - 1 - x; y = HEIGHT - 1 - y; break;
       case 3: t = x; x = y; y = HEIGHT - 1 - t; break;
     }
-    _draw[y][x] = color;
+    if (_framesOk && !singleBuffer) _bufDraw.c[y / _rpc][(y % _rpc) * _w + x] = color;
   }
 
   void fillScreen(uint16_t color) override {
-    for (int y = 0; y < PANEL_H; y++)
-      for (int x = 0; x < PANEL_W; x++) _draw[y][x] = color;
+    if (!_framesOk || singleBuffer) return;
+    for (int k = 0; k < _nch; k++) {
+      uint16_t *p = _bufDraw.c[k];
+      for (int i = 0, n = chunkPx(k); i < n; i++) p[i] = color;
+    }
   }
 
   // Hand the finished drawing to the panel and return at once (like the HUB75 library's
@@ -173,9 +229,9 @@ class ICND2153PanelDMA : public Adafruit_GFX {
   // The frame is copied into a pending buffer; the upload task swaps it in whole when it
   // starts an upload, so a frame can never change while it's being sent (no tearing).
   void flipDMABuffer() {
-    if (!_begun) return;
+    if (!_begun || singleBuffer) return;
     portENTER_CRITICAL(&_mux);
-    memcpy((void *)_pendBuf, _draw, sizeof(_draw));
+    for (int k = 0; k < _nch; k++) memcpy(_pendBuf->c[k], _bufDraw.c[k], (size_t)chunkPx(k) * 2);
     _newFrame = true;
     portEXIT_CRITICAL(&_mux);
     xTaskNotifyGive(_task);
@@ -193,18 +249,40 @@ class ICND2153PanelDMA : public Adafruit_GFX {
   void setBrightness(uint8_t b) {
     _brightness = b;
     const float e = b / 255.0f;
+    // gainBrightness: full gray values, brightness from the LED current
+    uint8_t g = 0;
+    if (gainBrightness && b > 0 && gainExponent > 0.0f) {
+      const float gf = 255.0f * powf(e, 1.0f / gainExponent) + 0.5f;
+      if (gf >= gainMin) g = gf >= 255.0f ? 255 : (uint8_t)gf;
+    }
+    if (g) {
+      for (int c = 0; c < 3; c++) _scale[c] = 1.0f;
+      if (g != _gain || _dimActive) {
+        _gain = g;
+        _dimActive = false;
+        applyRange();
+      }
+      return;
+    }
+    const bool hadGain = _gain != 0;
+    _gain = 0;
     float lim = dimRangeRatio[0];
     for (int c = 1; c < 3; c++) if (dimRangeRatio[c] < lim) lim = dimRangeRatio[c];
     const bool dim = useDimRange && b > 0 && b < dimRangeBelow && lim > 0.0f && e <= lim;
     for (int c = 0; c < 3; c++) _scale[c] = dim ? e / dimRangeRatio[c] : e;
-    if (dim != _dimActive) {
+    if (dim != _dimActive || hadGain) {
       _dimActive = dim;
       applyRange();
     }
   }
   bool dimRangeActive() const { return _dimActive; }
+  uint8_t gainActive() const { return _gain; }   // gain in use by gainBrightness (0 = not in use)
 
   // Optional minimum level for lit LEDs (0-4095, 0 = off). Takes effect on the next show().
+  // Very small gray levels shimmer while the screen animates (every upload disturbs them),
+  // and artwork with dark tones has them at any brightness. With grayLift false, levels below
+  // the floor are raised to it (dark shades merge); with grayLift true, every lit level is
+  // shifted up so the darkest sits at the floor and darker shades stay distinct above it.
   void setGrayFloor(uint16_t f) { grayFloor = f > GRAY_MAX / 4 ? GRAY_MAX / 4 : f; buildGamma(); }
   uint16_t getGrayFloor() const { return grayFloor; }
 
@@ -213,6 +291,41 @@ class ICND2153PanelDMA : public Adafruit_GFX {
   }
 
   uint32_t lastUploadUs() const { return _lastUploadUs; }
+  uint32_t lastBuildUs() const { return _lastBuildUs; }   // the part of it spent building slices (CPU)
+  bool pipelined() const { return _pipe; }
+  // Build the next slice while the current one plays (needs one more slice buffer, ~18 KB of
+  // DMA memory). Set before begin(); falls back to one-after-the-other if the memory isn't there.
+  bool pipelineUpload = true;
+  // Set before begin() to keep only one frame buffer (saves two frames' worth of RAM: 18 KB
+  // per panel). The Adafruit_GFX drawing calls then do nothing; instead, when
+  // uploading() is false, write the next frame with frameRow() and hand it over with
+  // frameReady(). Meant for sketches that draw into their own buffer anyway.
+  bool singleBuffer = false;
+  // Row y (0 = top of the whole display, as drawn) of the frame to send, _w pixels of RGB565.
+  // Only while uploading() is false, and only with singleBuffer.
+  uint16_t *frameRow(int y) { return (_framesOk && singleBuffer) ? _bufA.c[y / _rpc] + (y % _rpc) * _w : nullptr; }
+  // The frame written with frameRow() is complete: send it.
+  void frameReady() {
+    if (!_begun || !singleBuffer) return;
+    portENTER_CRITICAL(&_mux);
+    _newFrame = true;
+    portEXIT_CRITICAL(&_mux);
+    xTaskNotifyGive(_task);
+  }
+  // True while a flipped frame is waiting or being uploaded. Animations can render the next
+  // frame meanwhile and flip once this is false, so every frame is shown and none is dropped.
+  bool uploading() const { return _begun && (_newFrame || _resend || _busy); }
+
+  // Diagnostics: time building one whole frame's slices on the calling core (nothing is sent).
+  // Returns 0 if an upload is in progress. Call only from the code that flips frames.
+  uint32_t benchBuild() {
+    if (!_begun || uploading()) return 0;
+    const uint32_t t0 = micros();
+    for (int part = 0; part < uploadParts; part++) buildStream(part, _stream);
+    return micros() - t0;
+  }
+  void setTaskPriority(int p) { taskPriority = p; if (_task) vTaskPrioritySet(_task, p); }
+  int uploadCore() const { return taskCore; }
 
   // Test switch: include VSYNC in the setup sequence of each update (applied next upload)
   void setVsyncOnUpdate(bool on) {
@@ -272,25 +385,56 @@ class ICND2153PanelDMA : public Adafruit_GFX {
   static uint16_t rowBits(int r) { return (uint16_t)((r & 31) << 6); }
 
   ICND2153Pins _p;
-  uint16_t _draw[PANEL_H][PANEL_W];             // what the sketch draws into
+  static int clampTiles(int v, int other) {           // at least 1, at most MAX_PANELS in all
+    if (v < 1) v = 1;
+    if (other < 1) other = 1;
+    return v * other > MAX_PANELS ? MAX_PANELS / other : v;
+  }
+  struct Place { uint8_t tx, ty; bool rot; };
+  int _tilesX = 1, _tilesY = 1, _n = 1, _chips = CHIPS, _w = PANEL_W, _h = PANEL_H;
+  Place _place[MAX_PANELS];
+  // Frame buffers are split into chunks of whole rows (at most FB_CHUNK_PX pixels each), so
+  // they fit in the ESP32's fragmented heap even for several panels.
+  enum : int { FB_CHUNK_PX = 4608, FB_MAX_CHUNKS = 48 };   // 9 KB chunks
+  struct FrameBuf { uint16_t *c[FB_MAX_CHUNKS] = {}; };
+  int _rpc = PANEL_H, _nch = 1;     // rows per chunk, chunks per buffer
+  bool _framesOk = false;
+  FrameBuf _bufDraw;                // what the sketch draws into (_w x _h)
   // Two frame snapshots: _pendBuf receives flips, _workBuf is what the task is sending.
   // The task swaps the pointers (under _mux) at the start of each upload.
-  uint16_t _snapA[PANEL_H][PANEL_W];
-  uint16_t _snapB[PANEL_H][PANEL_W];
-  uint16_t (*volatile _pendBuf)[PANEL_W] = _snapA;
-  uint16_t (*_workBuf)[PANEL_W] = _snapB;
+  FrameBuf _bufA, _bufB;
+  FrameBuf *volatile _pendBuf = &_bufA;
+  FrameBuf *_workBuf = &_bufB;
+  int chunkPx(int k) const { const int rows = (k == _nch - 1) ? _h - k * _rpc : _rpc; return rows * _w; }
+  bool allocFrames() {
+    if (_framesOk) return true;
+    FrameBuf *bufs[3] = {&_bufA, &_bufDraw, &_bufB};
+    if (singleBuffer) { _pendBuf = &_bufA; _workBuf = &_bufA; }   // the task's swap then changes nothing
+    for (int n = 0; n < (singleBuffer ? 1 : 3); n++) {
+      FrameBuf *b = bufs[n];
+      for (int k = 0; k < _nch; k++)
+        if (!b->c[k] && !(b->c[k] = (uint16_t *)calloc(chunkPx(k), 2))) return false;
+    }
+    _framesOk = true;
+    return true;
+  }
   portMUX_TYPE _mux = portMUX_INITIALIZER_UNLOCKED;
   uint16_t _gamma[256];
   uint8_t _brightness = 128;
   float _scale[3] = {128 / 255.0f, 128 / 255.0f, 128 / 255.0f};  // per-colour image scale (after the range choice)
   bool _dimActive = false;
+  uint8_t _gain = 0;          // gainBrightness: gain in use (0 = gray scaling instead)
   uint16_t _reg2Normal[3] = {0x67FF, 0x67FF, 0x67FF};
   uint16_t grayFloor = 0;     // optional minimum level for lit LEDs (0 = off, like HUB75)
 
   std::vector<Seg> _refresh, _init, _vsync, _stream, _finish;
+  std::vector<Seg> _streamB;          // second slice buffer: the next slice is built while one plays
   Loop _loopA, _loopB;
   Chain _chFirst, _chMid, _chLast;
-  int _partWords = STREAM_WORDS;
+  Chain _chMidB, _chLastB;            // the same chains playing from _streamB
+  bool _pipe = false;                 // building and playing overlap (two slice buffers)
+  uint32_t _lastBuildUs = 0;
+  int _partWords = 0;
   int _cur = 0;
   bool _begun = false;
   TaskHandle_t _task = nullptr;
@@ -310,10 +454,20 @@ class ICND2153PanelDMA : public Adafruit_GFX {
   volatile uint32_t _lastUploadUs = 0;
 
   void applyRange() {
-    for (int c = 0; c < 3; c++)
-      // Low range: change only the range bits (11 -> 01, so 0x67FF -> 0x65FF). Clearing the
-      // other bits too (0x41FF) made unlit LEDs glow brown on the tested panel.
-      _regs[2][c] = _dimActive ? (uint16_t)((_reg2Normal[c] & ~0x0300) | 0x0100) : _reg2Normal[c];
+    for (int c = 0; c < 3; c++) {
+      if (_gain) {
+        // gainBrightness: register 2 bits 1-8 hold an 8-bit current gain (measured: halving
+        // it roughly halves the current). Scale this colour's own gain by _gain / 255.
+        const uint16_t base = _reg2Normal[c];
+        const uint32_t own = (base >> 1) & 0xFF;
+        const uint16_t gc = (uint16_t)((own * _gain + 127) / 255);
+        _regs[2][c] = (uint16_t)((base & ~0x01FE) | (gc << 1));
+      } else {
+        // Low range: change only the range bits (11 -> 01, so 0x67FF -> 0x65FF). Clearing the
+        // other bits too (0x41FF) made unlit LEDs glow brown on the tested panel.
+        _regs[2][c] = _dimActive ? (uint16_t)((_reg2Normal[c] & ~0x0300) | 0x0100) : _reg2Normal[c];
+      }
+    }
     _regsDirty = true;
   }
 
@@ -347,7 +501,10 @@ class ICND2153PanelDMA : public Adafruit_GFX {
     if (full == 0 || scale <= 0.0f) return 0;
     uint32_t v = (uint32_t)(full * scale + 0.5f);
     if (v == 0) v = 1;                      // a lit LED stays lit at any brightness
-    if (v < grayFloor) v = grayFloor;
+    if (grayFloor) {
+      if (grayLift) v = grayFloor + (v * (uint32_t)(GRAY_MAX - grayFloor) + GRAY_MAX / 2) / GRAY_MAX;
+      else if (v < grayFloor) v = grayFloor;
+    }
     return (uint16_t)(v > GRAY_MAX ? GRAY_MAX : v);
   }
 
@@ -362,7 +519,7 @@ class ICND2153PanelDMA : public Adafruit_GFX {
   // One register to every chip. Each LED colour's chips get their own value; remember the
   // pins are rotated on this panel: R1/R2 lines feed the blue chips, G the red, B the green.
   void regWrite(std::vector<uint16_t> &v, uint16_t red, uint16_t green, uint16_t blue, int k) {
-    const int total = 16 * CHIPS;
+    const int total = 16 * _chips;
     for (int i = 0; i < total; i++) {
       const int bit = 15 - (i % 16);
       uint16_t w = 0;
@@ -412,12 +569,12 @@ class ICND2153PanelDMA : public Adafruit_GFX {
 
   // GCLK/row pattern woven into the data stream (same timing as the refresh frame)
   struct Pattern {
-    int r = 0, p = 0, gap, len;
+    int r = 0, p = 0, gap, len; uint16_t rb = 0;
     Pattern(int gapWords, int gclk) : gap(gapWords), len(gapWords + 2 * gclk) {}
     uint16_t next() {
-      uint16_t w = rowBits(r);
+      uint16_t w = rb;
       if (p >= gap && ((p - gap) & 1) == 0) w |= W_OE;
-      if (++p >= len) { p = 0; if (++r >= SCAN) r = 0; }
+      if (++p >= len) { p = 0; if (++r >= SCAN) r = 0; rb = rowBits(r); }
       return w;
     }
   };
@@ -466,13 +623,14 @@ class ICND2153PanelDMA : public Adafruit_GFX {
     return true;
   }
 
-  bool allocStream() {
+  bool allocStream() { return allocSegs(_stream); }
+  bool allocSegs(std::vector<Seg> &dst) {
     int left = _partWords;
     while (left > 0) {
       int n = std::min<int>(CHUNK, left);
       uint16_t *p = (uint16_t *)heap_caps_calloc(n, 2, MALLOC_CAP_DMA);
       if (!p) return false;
-      _stream.push_back({p, (uint16_t)n});
+      dst.push_back({p, (uint16_t)n});
       left -= n;
     }
     return true;
@@ -515,33 +673,68 @@ class ICND2153PanelDMA : public Adafruit_GFX {
   }
 
   // Image rows for one slice -> stream words, with the GCLK/row pattern woven in
-  void buildStream(int part) {
+  // Per-frame colour lookup: 5/6/5-bit channel -> grayscale level, so building the stream is
+  // three table reads per pixel instead of gamma + float scaling. Rebuilt at every upload (cheap).
+  uint16_t _lutR[32], _lutG[64], _lutB[32];
+  void buildLut() {
+    for (int i = 0; i < 32; i++) { _lutR[i] = level(_gamma[i << 3], _scale[0]); _lutB[i] = level(_gamma[i << 3], _scale[2]); }
+    for (int i = 0; i < 64; i++) _lutG[i] = level(_gamma[i << 2], _scale[1]);
+  }
+  // SPREAD4[n]: the 4 bits of n spread into 4 bytes (bit 3 -> byte 0 ... bit 0 -> byte 3), so
+  // six colour lines can be transposed into data words a nibble at a time.
+  static uint32_t spread4(int n) {
+    return ((n >> 3) & 1) | (((n >> 2) & 1) << 8) | (((n >> 1) & 1) << 16) | ((uint32_t)(n & 1) << 24);
+  }
+
+  void buildStream(int part) { buildStream(part, _stream); }
+  void buildStream(int part, std::vector<Seg> &dst) {
+    static uint32_t SPREAD4[16];
+    if (!SPREAD4[15]) for (int n = 0; n < 16; n++) SPREAD4[n] = spread4(n);
+    if (part == 0) buildLut();
     const int rowsPer = SCAN / uploadParts;
     Pattern pat(rowGapWords, gclkPerRow);
-    size_t si = 0, k = 0;
+    const bool gclk = gclkDuringUpload;
+    const int sw = swapWords ? 1 : 0;
+    size_t si = 0; int k = 0;
+    uint16_t *sp = dst[0].p; int sn = dst[0].n;
     for (int row = part * rowsPer; row < (part + 1) * rowsPer; row++) {
       const int yt = PANEL_H - 1 - row;            // panel is mounted upside down
       const int yb = PANEL_H - 1 - (row + SCAN);
       for (int ch = 0; ch < 16; ch++) {
-        for (int chip = 0; chip < CHIPS; chip++) {
-          const int x = (CHIPS - 1 - chip) * 16 + (15 - ch);  // channels reversed in each chip
-          uint16_t tr, tg, tb, br, bg, bb;
-          toGray(_workBuf[yt][x], tr, tg, tb);
-          toGray(_workBuf[yb][x], br, bg, bb);
+        for (int chip = 0; chip < _chips; chip++) {
+          // The first words shifted in travel furthest: they end up in the last panel's chips.
+          const int cp = _n - 1 - chip / CHIPS;               // chain position of this chip's panel
+          const int lc = chip % CHIPS;
+          const int x = (CHIPS - 1 - lc) * 16 + (15 - ch);   // channels reversed in each chip
+          const uint16_t ct = workPixel(cp, x, yt), cb = workPixel(cp, x, yb);
           // Color pins are rotated on this panel: R pin -> blue, G pin -> red, B pin -> green
-          const uint16_t line[6] = {tb, tr, tg, bb, br, bg};
-          for (int bit = 15; bit >= 0; bit--) {
-            uint16_t w = 0;
-            for (int n = 0; n < 6; n++) w |= ((line[n] >> bit) & 1) << n;
-            if (chip == CHIPS - 1 && bit == 0) w |= W_LAT;   // DATA_LATCH
-            if (gclkDuringUpload) w |= pat.next();
-            Seg &s = _stream[si];
-            s.p[swapWords ? (k ^ 1) : k] = w;
-            if (++k >= s.n) { k = 0; si++; }
+          const uint16_t line[6] = { _lutB[ct & 31], _lutR[ct >> 11], _lutG[(ct >> 5) & 63],
+                                     _lutB[cb & 31], _lutR[cb >> 11], _lutG[(cb >> 5) & 63] };
+          const bool lastChip = (chip == _chips - 1);
+          // 16 words, most significant bit first, four at a time
+          for (int nib = 3; nib >= 0; nib--) {
+            const int sh = nib * 4;
+            const uint32_t q = SPREAD4[(line[0] >> sh) & 15] | (SPREAD4[(line[1] >> sh) & 15] << 1) | (SPREAD4[(line[2] >> sh) & 15] << 2)
+                             | (SPREAD4[(line[3] >> sh) & 15] << 3) | (SPREAD4[(line[4] >> sh) & 15] << 4) | (SPREAD4[(line[5] >> sh) & 15] << 5);
+            for (int j = 0; j < 4; j++) {
+              uint16_t w = (q >> (8 * j)) & 0x3F;
+              if (lastChip && nib == 0 && j == 3) w |= W_LAT;  // DATA_LATCH on the very last bit
+              if (gclk) w |= pat.next();
+              sp[k ^ sw] = w;
+              if (++k >= sn) { k = 0; if (++si < dst.size()) { sp = dst[si].p; sn = dst[si].n; } }
+            }
           }
         }
       }
     }
+  }
+
+  // Panel-local pixel (x, y) of chain panel cp, from the frame being sent
+  uint16_t workPixel(int cp, int x, int y) const {
+    const Place &pl = _place[cp];
+    if (pl.rot) { x = PANEL_W - 1 - x; y = PANEL_H - 1 - y; }
+    const int gy = pl.ty * PANEL_H + y;
+    return _workBuf->c[gy / _rpc][(gy % _rpc) * _w + pl.tx * PANEL_W + x];
   }
 
   // Re-send the frame that's on screen (after a brightness or register change)
@@ -559,7 +752,7 @@ class ICND2153PanelDMA : public Adafruit_GFX {
         portENTER_CRITICAL(&_mux);
         const bool go = _newFrame || _resend;
         if (_newFrame) {                       // take the newest flipped frame, whole
-          uint16_t (*t)[PANEL_W] = _workBuf;
+          FrameBuf *t = _workBuf;
           _workBuf = _pendBuf;
           _pendBuf = t;
           _newFrame = false;
@@ -594,25 +787,47 @@ class ICND2153PanelDMA : public Adafruit_GFX {
         for (int k = 0; k < sg.n && i < v.size(); k++, i++) sg.p[swapWords ? (k ^ 1) : k] = v[i];
     }
     const int passes = doubleUpload ? 2 : 1;
+    uint32_t buildUs = 0;
+    if (_pipe && uploadParts > 1) {
+      // Slices alternate between the two buffers: build slice i+1 while slice i plays.
+      const int total = passes * uploadParts;
+      uint32_t b0 = micros(); buildStream(0, _stream); buildUs += micros() - b0;
+      for (int i = 0; i < total; i++) {
+        const int part = i % uploadParts, pass = i / uploadParts;
+        const bool useB = i & 1, last = (part == uploadParts - 1);
+        Chain &c = (pass == 0 && part == 0) ? _chFirst : last ? (useB ? _chLastB : _chLast) : (useB ? _chMidB : _chMid);
+        Loop &nxt = start(c);
+        if (i + 1 < total) { b0 = micros(); buildStream((i + 1) % uploadParts, (i + 1) & 1 ? _streamB : _stream); buildUs += micros() - b0; }
+        finish(nxt);
+      }
+      _lastBuildUs = buildUs;
+      _lastUploadUs = micros() - t0;
+      return;
+    }
     for (int pass = 0; pass < passes; pass++) {
       for (int part = 0; part < uploadParts; part++) {
-        buildStream(part);
+        uint32_t b0 = micros(); buildStream(part); buildUs += micros() - b0;
         const bool last = (part == uploadParts - 1);
         Chain &c = last ? _chLast : (pass == 0 && part == 0 ? _chFirst : _chMid);
         // With a single part, the first pass uses the chain that also has the init sequence
         play(uploadParts == 1 && pass == 0 ? _chFirst : c);
       }
     }
+    _lastBuildUs = buildUs;
     _lastUploadUs = micros() - t0;
   }
 
   // Splice a chain in after the current refresh frame and wait until it has played
-  void play(Chain &c) {
+  void play(Chain &c) { finish(start(c)); }
+  Loop &start(Chain &c) {
     Loop &cur = _cur ? _loopB : _loopA;
     Loop &nxt = _cur ? _loopA : _loopB;
     linkLoop(nxt);              // the loop we'll land on must loop on itself
     c.tail->next = nxt.first;   // chain ends in that loop
     cur.last->next = c.first;   // splice: after this frame, play the chain
+    return nxt;
+  }
+  void finish(Loop &nxt) {      // wait until the chain has played and the DMA is back looping
     if (!sleepUntilInLoop(nxt, 200) && !_warned) {
       Serial.println("ICND2153PanelDMA: upload completion not detected");
       _warned = true;
