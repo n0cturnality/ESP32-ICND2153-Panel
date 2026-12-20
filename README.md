@@ -131,6 +131,7 @@ void loop() {
 | `busMHz` | 20 | I2S word clock: 5, 10 or 20 MHz. The panel's GCLK runs at half this. |
 | `uploadParts` | 0 (auto) | The image is uploaded in this many slices through one reused buffer: 1, 2, 3, 4, 6, 8, 12 or 24. 0 picks 4 per panel (4 for one panel, 8 for two). Fewer slices are faster but need more DMA memory. |
 | `doubleUpload` | true | Writes the image twice per update. Steadier on the single-panel test (with gray-scaled brightness). One pass halves the upload time: on the three-panel column, about 10 frames per second instead of 6. |
+| `settleMs` | 60 | With `doubleUpload` off: when no new frame arrives within this many milliseconds, the last frame is written once more to the chips' other image buffer, so a paused animation doesn't jitter between it and the frame before. 0 = off. |
 | `pipelineUpload` | true | Builds the next slice while the current one plays. Faster, but needs one more slice buffer (up to ~18 KB of DMA memory); falls back if the memory isn't there. Set false to leave memory for Wi-Fi/HTTPS. |
 | `singleBuffer` | false | Keeps one frame buffer instead of three (saves two frames: 18 KB per panel). The Adafruit GFX calls then draw nothing; use `frameRow()` / `frameReady()`. For sketches that render into their own buffer anyway. |
 | `useDimRange` | true | Below `dimRangeBelow`, use the chips' low-current range with the image scaled up per colour. Removes flicker at low brightness, with a slight colour shift. |

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **Settle pass (`settleMs`, default 60):** with `doubleUpload` off, each upload fills only one
+  of the chips' two image buffers, so when frames pause the panel could alternate between the
+  new frame and the one before, and animation jittered back and forth. Now, when no new frame
+  arrives within `settleMs` of a one-pass upload, the same frame is written to the other buffer
+  too. `0` turns it off. Tested on the three-panel column.
+
 ## 0.3.0
 
 - **Chaining:** up to 8 panels on one chain. The constructor takes the arrangement
