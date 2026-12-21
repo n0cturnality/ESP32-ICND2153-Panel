@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.2
+
+- **Uploads about 1.7× faster, no extra memory.** Building each slice (the frame converted to
+  the chips' words, with the GCLK/row pattern woven in) took most of the upload time. Pixel rows
+  are now looked up once per row instead of per pixel, the GCLK pattern is copied from the
+  refresh frame (the same words, in the same order and word-pair swap) instead of being computed
+  word by word, and words are written in pairs. The output is identical bit for bit (checked
+  against 0.3.1 for 8, 12 and 24 slices, both word orders, GCLK on and off, and a rotated panel).
+  On the three-panel column: building 58 → 29 ms, upload 74 → 42 ms, about 10 → 15 frames per
+  second with one upload pass; memory unchanged.
+
 ## 0.3.1
 
 - **Settle pass (`settleMs`, default 60):** with `doubleUpload` off, each upload fills only one

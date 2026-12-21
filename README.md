@@ -12,7 +12,7 @@ These panels have the familiar HUB75 connector, but they aren't ordinary shift-r
 - **Same colours as ESP32-HUB75-MatrixPanel-DMA.** The colour mapping matches that library's 6-bit CIE mapping exactly, so a project can mix both panel types.
 - **Familiar API.** `begin()`, `clearScreen()`, `flipDMABuffer()`, `setBrightness8()` and `color565()` work like they do in ESP32-HUB75-MatrixPanel-DMA, so existing sketches port with few changes.
 
-> **Status: 0.3.1.** Built and tested on one panel model (below) with a classic ESP32, as a single panel and as a column of three chained panels. Panel size, colour order and orientation within a panel are currently fixed to that panel. Reports from other ICND2153 panels are very welcome.
+> **Status: 0.3.2.** Built and tested on one panel model (below) with a classic ESP32, as a single panel and as a column of three chained panels. Panel size, colour order and orientation within a panel are currently fixed to that panel. Reports from other ICND2153 panels are very welcome.
 
 ## Tested hardware
 
@@ -77,7 +77,7 @@ panel.setPanelPlace(1, 0, 0, true);    // chain panel 1 is the left-hand tile, t
 
 The ChainTest example shows numbered tiles and prints the right `setPanelPlace()` lines for your setup. Each panel needs its own 5 V feed (about 0.75 A each at full white), all grounds joined. Up to 8 panels.
 
-Tested: three panels in a column (96×144), wired from the bottom up with the middle panel turned 180°. Each upload carries three times the data: continuous animation there ran at about 6 frames per second with two upload passes and about 10 with one (`doubleUpload = false`).
+Tested: three panels in a column (96×144), wired from the bottom up with the middle panel turned 180°. Each upload carries three times the data: continuous animation there ran at about 6 frames per second with two upload passes and about 10 with one (`doubleUpload = false`). Since 0.3.2 builds slices about twice as fast, one pass runs at about 15 (upload 42 ms, of which 29 ms building, plus the sketch's own drawing).
 
 ## Usage
 
@@ -147,7 +147,7 @@ void loop() {
 
 - **Peripherals:** I2S1 and its DMA.
 - **RAM:** about 65 KB for one panel. That's the DMA buffers and descriptors (~34 KB), the drawing buffer and two frame snapshots (~27 KB), and the upload task's stack (4 KB). Each extra panel adds about 27 KB of frame buffers (9 KB with `singleBuffer`); the DMA buffers grow with the slice size, so more `uploadParts` keeps them small. `pipelineUpload` adds one more slice buffer.
-- **CPU:** the refresh uses none. Each update builds and uploads the frame in a few milliseconds on core 0, at low priority.
+- **CPU:** the refresh uses none. Each update builds the frame's slices on core 0, at low priority, and waits (asleep) while each one plays. Building is most of the time: on the three-panel column (one pass, 24 slices) about 29 ms of a 42 ms upload; 58 of 74 ms before 0.3.2. `lastUploadUs()` and `lastBuildUs()` report it.
 
 ## How it works
 
