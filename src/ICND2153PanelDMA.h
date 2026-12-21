@@ -87,6 +87,12 @@ class ICND2153PanelDMA : public Adafruit_GFX {
   int gclkPerRow = 138;          // required by the chip (96 and 80 lose row sync)
   int rowGapWords = 10;          // OE-low words at each row change
   bool doubleUpload = true;      // write both of the chips' buffers (needed for reliable updates)
+  // With doubleUpload off, each upload writes one of the chips' two image buffers, so the other
+  // still holds the frame before. While frames keep coming that never shows; when they pause
+  // (a slow stretch, or the last frame), the panel can show both in turn and the picture
+  // jitters back and forth. So when no new frame arrives within settleMs of a one-pass upload,
+  // the same frame is written once more to the other buffer. 0 = don't.
+  int settleMs = 60;
   int taskCore = 0;              // core for the upload task (see begin())
   int taskPriority = 1;
   bool useDimRange = true;       // use the chips' low-current range at low brightness, with the
@@ -746,11 +752,19 @@ class ICND2153PanelDMA : public Adafruit_GFX {
   static void taskEntry(void *arg) { static_cast<ICND2153PanelDMA *>(arg)->taskLoop(); }
 
   void taskLoop() {
+    bool settle = false;     // the chips' other buffer still holds the frame before
     for (;;) {
-      ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+      const bool woke = ulTaskNotifyTake(pdTRUE, settle && settleMs > 0 ? pdMS_TO_TICKS(settleMs) : portMAX_DELAY) > 0;
+      if (!woke && settle) {   // no new frame in time: write this one to the other buffer too
+        portENTER_CRITICAL(&_mux);
+        if (!_newFrame) _resend = true;
+        portEXIT_CRITICAL(&_mux);
+      }
+      settle = false;
       for (;;) {
         portENTER_CRITICAL(&_mux);
         const bool go = _newFrame || _resend;
+        const bool fresh = _newFrame;
         if (_newFrame) {                       // take the newest flipped frame, whole
           FrameBuf *t = _workBuf;
           _workBuf = _pendBuf;
@@ -767,6 +781,7 @@ class ICND2153PanelDMA : public Adafruit_GFX {
           _regsDirty = true;
         }
         _busy = false;
+        settle = !doubleUpload && fresh;   // a re-send of the same frame leaves both buffers alike
         // Always sleep one tick between uploads. Uploads poll rather than sleep while the
         // DMA plays, so when frames arrive back to back (splash, animations) this is what
         // lets lower-priority tasks and core 0's idle task run (else: watchdog reset).
