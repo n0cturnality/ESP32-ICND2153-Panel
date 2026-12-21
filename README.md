@@ -12,7 +12,7 @@ These panels have the familiar HUB75 connector, but they aren't ordinary shift-r
 - **Same colours as ESP32-HUB75-MatrixPanel-DMA.** The colour mapping matches that library's 6-bit CIE mapping exactly, so a project can mix both panel types.
 - **Familiar API.** `begin()`, `clearScreen()`, `flipDMABuffer()`, `setBrightness8()` and `color565()` work like they do in ESP32-HUB75-MatrixPanel-DMA, so existing sketches port with few changes.
 
-> **Status: 0.3.0.** Built and tested on one panel model (below) with a classic ESP32, as a single panel and as a column of three chained panels. Panel size, colour order and orientation within a panel are currently fixed to that panel. Reports from other ICND2153 panels are very welcome.
+> **Status: 0.3.1.** Built and tested on one panel model (below) with a classic ESP32, as a single panel and as a column of three chained panels. Panel size, colour order and orientation within a panel are currently fixed to that panel. Reports from other ICND2153 panels are very welcome.
 
 ## Tested hardware
 
@@ -206,6 +206,18 @@ Dim colours can shimmer on these panels while the screen animates. This took a w
 - **Dark colours in the artwork itself** (a night sky, faint glows, shadows) are small values at any brightness, so the gain alone can't fix them. On a three-panel column showing an animated scene, a gray floor of 800 (`setGrayFloor(800)`) was needed before they were steady. `grayLift` shifts every lit colour up by the floor instead of raising only the darkest ones, so dark gradients stay distinct.
 
 In short, for animated content: `gainBrightness = true`, and if the artwork has very dark tones, a gray floor (around 800) with `grayLift = true`.
+
+### Two image buffers and one-pass uploads
+
+Each chip keeps two image buffers and shows them in turn, and every upload writes one of them. With `doubleUpload = false` (about 10 instead of 6 frames per second on the three-panel column) the other buffer still holds the frame before. While frames keep coming this never shows. When they pause, for example while the sketch is busy with a slow HTTPS request on the same core, the panel can show the new frame and the previous one in turn, and the animation jitters back and forth. The settle pass fixes it: when no new frame arrives within `settleMs` (60 ms) of a one-pass upload, the same frame is written to the other buffer too. It costs one extra upload per pause and nothing while frames keep coming.
+
+### Wi-Fi alongside the panels
+
+Tested on the three-panel column, with the ESP32 fetching data over HTTPS every minute:
+
+- **The refresh doesn't disturb Wi-Fi.** The I2S clock and the ribbon cables run all the time, even with the panels dark. With the problem below fixed, the board ran for hours with no failed connections at -60 to -70 dBm.
+- **Not the panel, but worth knowing:** on a UniFi network the ESP32 lost all traffic for 1–3 minutes about every 30 minutes, while it still reported Wi-Fi as connected (even plain connections to the router failed). One dropout logged `wifi:Invalid MMIE`. Turning off the ESP32's management-frame protection (PMF, 802.11w) ended the dropouts: set `pmf_cfg.capable = false` in the station config before connecting (the Arduino core turns it on in `WiFi.begin()`). Networks that require PMF (WPA3) won't accept the board with it off.
+- **Power:** the panels draw about 0.72 A each at full white and full gain, so three panels stay around 2.2 A at most. The LED current follows the gain setting, so `gainBrightness` at lower brightness draws less.
 
 ### Tested-panel specifics (currently fixed in code)
 
