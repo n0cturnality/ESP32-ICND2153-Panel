@@ -693,41 +693,60 @@ class ICND2153PanelDMA : public Adafruit_GFX {
   }
 
   void buildStream(int part) { buildStream(part, _stream); }
+  // About 4x faster than building word by word: pixel rows are looked up once per row, the
+  // GCLK/row pattern is copied from the refresh frame (the same words, in the same order and
+  // word-pair swap), and words are written two at a time.
   void buildStream(int part, std::vector<Seg> &dst) {
     static uint32_t SPREAD4[16];
     if (!SPREAD4[15]) for (int n = 0; n < 16; n++) SPREAD4[n] = spread4(n);
     if (part == 0) buildLut();
     const int rowsPer = SCAN / uploadParts;
-    Pattern pat(rowGapWords, gclkPerRow);
     const bool gclk = gclkDuringUpload;
-    const int sw = swapWords ? 1 : 0;
-    size_t si = 0; int k = 0;
-    uint16_t *sp = dst[0].p; int sn = dst[0].n;
+    const bool sw = swapWords;
+    // where each chip's 16 channels come from: its panel, and the x of channel 0 (channels reversed)
+    uint8_t cpOf[MAX_PANELS * CHIPS]; int16_t x0Of[MAX_PANELS * CHIPS];
+    for (int chip = 0; chip < _chips; chip++) {
+      // The first words shifted in travel furthest: they end up in the last panel's chips.
+      cpOf[chip] = (uint8_t)(_n - 1 - chip / CHIPS);
+      x0Of[chip] = (int16_t)((CHIPS - 1 - chip % CHIPS) * 16 + 15);
+    }
+    // output cursor and pattern cursor (the refresh frame), both in raw (swapped) order
+    size_t si = 0; uint16_t *sp = dst[0].p; int sk = 0, sn = dst[0].n;
+    size_t ri = 0; const uint16_t *rp = _refresh[0].p; int rk = 0, rn = _refresh[0].n;
+    const uint16_t *rowT[MAX_PANELS], *rowB[MAX_PANELS]; bool rot[MAX_PANELS];
     for (int row = part * rowsPer; row < (part + 1) * rowsPer; row++) {
-      const int yt = PANEL_H - 1 - row;            // panel is mounted upside down
-      const int yb = PANEL_H - 1 - (row + SCAN);
+      for (int cp = 0; cp < _n; cp++) {
+        const Place &pl = _place[cp];
+        int yt = PANEL_H - 1 - row, yb = PANEL_H - 1 - (row + SCAN);   // panel is mounted upside down
+        if (pl.rot) { yt = PANEL_H - 1 - yt; yb = PANEL_H - 1 - yb; }
+        const int gt = pl.ty * PANEL_H + yt, gb = pl.ty * PANEL_H + yb;
+        rowT[cp] = _workBuf->c[gt / _rpc] + (gt % _rpc) * _w + pl.tx * PANEL_W;
+        rowB[cp] = _workBuf->c[gb / _rpc] + (gb % _rpc) * _w + pl.tx * PANEL_W;
+        rot[cp] = pl.rot;
+      }
       for (int ch = 0; ch < 16; ch++) {
         for (int chip = 0; chip < _chips; chip++) {
-          // The first words shifted in travel furthest: they end up in the last panel's chips.
-          const int cp = _n - 1 - chip / CHIPS;               // chain position of this chip's panel
-          const int lc = chip % CHIPS;
-          const int x = (CHIPS - 1 - lc) * 16 + (15 - ch);   // channels reversed in each chip
-          const uint16_t ct = workPixel(cp, x, yt), cb = workPixel(cp, x, yb);
+          const int cp = cpOf[chip];
+          int x = x0Of[chip] - ch;
+          if (rot[cp]) x = PANEL_W - 1 - x;
+          const uint16_t ct = rowT[cp][x], cb = rowB[cp][x];
           // Color pins are rotated on this panel: R pin -> blue, G pin -> red, B pin -> green
-          const uint16_t line[6] = { _lutB[ct & 31], _lutR[ct >> 11], _lutG[(ct >> 5) & 63],
-                                     _lutB[cb & 31], _lutR[cb >> 11], _lutG[(cb >> 5) & 63] };
+          const uint16_t l0 = _lutB[ct & 31], l1 = _lutR[ct >> 11], l2 = _lutG[(ct >> 5) & 63],
+                         l3 = _lutB[cb & 31], l4 = _lutR[cb >> 11], l5 = _lutG[(cb >> 5) & 63];
           const bool lastChip = (chip == _chips - 1);
-          // 16 words, most significant bit first, four at a time
+          // 16 words, most significant bit first, four at a time, written as two word pairs
           for (int nib = 3; nib >= 0; nib--) {
             const int sh = nib * 4;
-            const uint32_t q = SPREAD4[(line[0] >> sh) & 15] | (SPREAD4[(line[1] >> sh) & 15] << 1) | (SPREAD4[(line[2] >> sh) & 15] << 2)
-                             | (SPREAD4[(line[3] >> sh) & 15] << 3) | (SPREAD4[(line[4] >> sh) & 15] << 4) | (SPREAD4[(line[5] >> sh) & 15] << 5);
-            for (int j = 0; j < 4; j++) {
-              uint16_t w = (q >> (8 * j)) & 0x3F;
-              if (lastChip && nib == 0 && j == 3) w |= W_LAT;  // DATA_LATCH on the very last bit
-              if (gclk) w |= pat.next();
-              sp[k ^ sw] = w;
-              if (++k >= sn) { k = 0; if (++si < dst.size()) { sp = dst[si].p; sn = dst[si].n; } }
+            const uint32_t q = SPREAD4[(l0 >> sh) & 15] | (SPREAD4[(l1 >> sh) & 15] << 1) | (SPREAD4[(l2 >> sh) & 15] << 2)
+                             | (SPREAD4[(l3 >> sh) & 15] << 3) | (SPREAD4[(l4 >> sh) & 15] << 4) | (SPREAD4[(l5 >> sh) & 15] << 5);
+            uint16_t w[4] = { (uint16_t)(q & 0x3F), (uint16_t)((q >> 8) & 0x3F), (uint16_t)((q >> 16) & 0x3F), (uint16_t)((q >> 24) & 0x3F) };
+            if (lastChip && nib == 0) w[3] |= W_LAT;            // DATA_LATCH on the very last bit
+            for (int pr = 0; pr < 4; pr += 2) {
+              uint16_t a = w[pr], b = w[pr + 1];
+              if (sw) { const uint16_t t = a; a = b; b = t; }
+              if (gclk) { a |= rp[rk]; b |= rp[rk + 1]; if ((rk += 2) >= rn) { if (++ri >= _refresh.size()) ri = 0; rp = _refresh[ri].p; rn = _refresh[ri].n; rk = 0; } }
+              sp[sk] = a; sp[sk + 1] = b;
+              if ((sk += 2) >= sn) { sk = 0; if (++si < dst.size()) { sp = dst[si].p; sn = dst[si].n; } }
             }
           }
         }
